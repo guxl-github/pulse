@@ -1,0 +1,137 @@
+# 每周把上游 jimmgreen/pulse 同步进本 fork：
+#   1) main 分支（git merge，保留本工作流文件）
+#   2) 全部 git tag
+#   3) 全部 release（标题 / 说明 / 预发布标记 / 全部附件，增量补齐；不删除旧附件）
+# 由 GitHub Actions 在云端定时执行，不依赖本机开机；也可在 Actions 页面手动触发。
+# 注意：推送 main / tag 使用仓库密钥 SYNC_TOKEN（需 repo + workflow 权限的 PAT），
+#       因为内置 GITHUB_TOKEN 无权推送包含 .github/workflows/* 改动的提交。
+name: Sync upstream
+
+on:
+  schedule:
+    # 27 3 * * 1 UTC
+    - cron: '27 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM: jimmgreen/pulse
+      FORK: guxl-github/pulse
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure git identity and credentials
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SYNC_TOKEN:-}" ]; then
+            echo "::error::Repository secret SYNC_TOKEN is missing (needs a PAT with repo + workflow scopes)."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
+
+      - name: Merge upstream main
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/jimmgreen/pulse.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "branch: already up to date with upstream/main."
+          else
+            git merge --no-edit -m "chore: sync upstream [skip ci]" upstream/main
+            git push origin main
+            echo "branch: merged and pushed."
+          fi
+
+      - name: Sync tags
+        run: |
+          set -euo pipefail
+          git fetch upstream --tags --force
+          missing=$(comm -23 \
+            <(git tag -l | sort -u) \
+            <(git ls-remote --tags origin | awk '{print $2}' | sed 's#^refs/tags/##' | grep -v '\^{}$' | sort -u))
+          if [ -z "$missing" ]; then
+            echo "tags: already up to date."
+          else
+            echo "$missing" | xargs -r git push origin
+            echo "tags: pushed $(echo "$missing" | wc -l) new tag(s)."
+          fi
+
+      - name: Sync releases and assets
+        run: |
+          set -euo pipefail
+          API="https://api.github.com"
+          AUTH="Authorization: Bearer $GH_TOKEN"
+          fetch_releases() {
+            local page=1
+            : > "$2"
+            while :; do
+              curl -fsSL --retry 3 -H "$AUTH" -H "Accept: application/vnd.github+json" \
+                "$API/repos/$1/releases?per_page=100&page=$page" -o /tmp/page.json
+              jq -c '.[]' /tmp/page.json >> "$2"
+              if [ "$(jq 'length' /tmp/page.json)" -lt 100 ]; then break; fi
+              page=$((page+1))
+            done
+          }
+          fetch_releases "$UPSTREAM" /tmp/up.jsonl
+          fetch_releases "$FORK" /tmp/fork.jsonl
+          jq -s '[.[] | select(.draft | not)]' /tmp/up.jsonl > /tmp/up.json
+          jq -s '.' /tmp/fork.jsonl > /tmp/fork.json
+          jq '[.[] | {key: .tag_name, value: [.assets[].name]}] | from_entries' /tmp/fork.json > /tmp/fork_assets.json
+          mkdir -p /tmp/dl
+          created=0
+          uploaded=0
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            fork_id=$(jq -r --arg t "$tag" '[.[] | select(.tag_name == $t)][0].id // ""' /tmp/fork.json)
+            if [ -z "$fork_id" ]; then
+              jq --arg t "$tag" '[.[] | select(.tag_name == $t)][0] | {tag_name: .tag_name, name: (.name // .tag_name), body: (.body // ""), prerelease: (.prerelease // false), draft: false}' /tmp/up.json > /tmp/create.json
+              resp=$(curl -fsSL --retry 3 -X POST -H "$AUTH" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" --data-binary @/tmp/create.json "$API/repos/$FORK/releases")
+              fork_id=$(printf '%s' "$resp" | jq -r '.id')
+              printf '%s\n' "$resp" | jq -c '.' >> /tmp/fork.jsonl
+              echo "release $tag: created (id $fork_id)"
+              created=$((created+1))
+            fi
+            jq -r --arg t "$tag" '.[] | select(.tag_name == $t) | .assets[] | [.name, .browser_download_url, (.size | tostring)] | @tsv' /tmp/up.json > /tmp/assets.tsv
+            while IFS=$'\t' read -r aname aurl asize; do
+              [ -n "$aname" ] || continue
+              if jq -e --arg t "$tag" --arg n "$aname" '(.[$t] // []) | index($n) != null' /tmp/fork_assets.json > /dev/null; then
+                continue
+              fi
+              echo "release $tag: downloading $aname ($asize bytes)"
+              curl -fsSL --retry 5 --retry-delay 3 -o "/tmp/dl/$aname" "$aurl"
+              enc=$(jq -rn --arg s "$aname" '$s | @uri')
+              echo "release $tag: uploading $aname"
+              ok=0
+              for attempt in 1 2 3 4 5 6 7 8; do
+                code=$(curl -sS -o /tmp/up_resp.json -w "%{http_code}" -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" -T "/tmp/dl/$aname" "https://uploads.github.com/repos/$FORK/releases/$fork_id/assets?name=$enc")
+                if [ "$code" = "201" ]; then ok=1; break; fi
+                echo "  upload HTTP $code, retry $attempt: $(head -c 200 /tmp/up_resp.json)"
+                sleep $((attempt * 15))
+              done
+              if [ "$ok" != "1" ]; then echo "::error::upload failed for $tag/$aname"; exit 1; fi
+              rm -f "/tmp/dl/$aname"
+              jq --arg t "$tag" --arg n "$aname" '.[$t] = ((.[$t] // []) + [$n])' /tmp/fork_assets.json > /tmp/fa.tmp && mv /tmp/fa.tmp /tmp/fork_assets.json
+              uploaded=$((uploaded+1))
+            done < /tmp/assets.tsv
+          done < <(jq -r '.[].tag_name' /tmp/up.json)
+          echo "releases: created $created, uploaded $uploaded asset(s)."
