@@ -134,4 +134,13 @@ jobs:
               uploaded=$((uploaded+1))
             done < /tmp/assets.tsv
           done < <(jq -r '.[].tag_name' /tmp/up.json)
+          # 与上游保持一致的 Latest 标记（修正/同步 "Latest" 徽标）
+          LATEST_TAG=$(curl -fsSL -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/repos/$UPSTREAM/releases/latest" | jq -r '.tag_name // ""')
+          if [ -n "$LATEST_TAG" ]; then
+            rid=$(curl -fsSL -H "$AUTH" -H "Accept: application/vnd.github+json" "$API/repos/$FORK/releases/tags/$LATEST_TAG" | jq -r '.id // ""')
+            if [ -n "$rid" ]; then
+              curl -fsSL -X PATCH -H "$AUTH" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -d '{"make_latest":"true"}' "$API/repos/$FORK/releases/$rid" > /dev/null
+              echo "latest: $LATEST_TAG"
+            fi
+          fi
           echo "releases: created $created, uploaded $uploaded asset(s)."
