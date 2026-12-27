@@ -9,8 +9,8 @@ name: Sync upstream
 
 on:
   schedule:
-    # 27 3 * * 1 UTC
-    - cron: '27 3 * * 1'
+    # 每天 27 3 * * * UTC
+    - cron: '27 3 * * *'
   workflow_dispatch:
 
 permissions:
